@@ -1,0 +1,845 @@
+From 127113d6e0ec97a6c1b9ce82f36b5a3ed00041dd Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 26 Dec 2026 05:25:36 +0000
+Subject: [PATCH] feat(ontology): add enumeration attributes to the model, OWL
+ and SHACL
+
+A data property can carry a fixed list of allowed values. It is written as an
+owl:oneOf datatype, read back on import, and suggests an sh:in rule.
+
+Co-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01ApfTKEQBkHkZow4W8qQ9ar
+---
+ .../Joseph-k-iype_2026-12-26_enumerations.log |  24 +++
+ src/back/core/w3c/owl/EnumerationRange.py     | 160 +++++++++++++++
+ src/back/core/w3c/owl/OntologyGenerator.py    |  38 +---
+ src/back/core/w3c/owl/OntologyParser.py       |   9 +-
+ src/back/core/w3c/owl/XsdTypes.py             |  38 ++++
+ src/back/core/w3c/shacl/SHACLService.py       |  31 +--
+ src/back/core/w3c/shacl/ValueConstraints.py   |  20 ++
+ src/back/objects/ontology/ClassModel.py       |   2 +
+ src/back/objects/ontology/Editor.py           |   4 +
+ .../ontology/js/ontology-information.js       |   2 +
+ .../ontology/js/ontology-shared-panels.js     |   8 +-
+ .../units/front/test_studio_attribute_save.py |  24 +++
+ .../ontology/test_enumeration_attributes.py   | 190 ++++++++++++++++++
+ 13 files changed, 499 insertions(+), 51 deletions(-)
+ create mode 100644 changelogs/v0.10.0/Joseph-k-iype_2026-12-26_enumerations.log
+ create mode 100644 src/back/core/w3c/owl/EnumerationRange.py
+ create mode 100644 src/back/core/w3c/owl/XsdTypes.py
+ create mode 100644 tests/units/front/test_studio_attribute_save.py
+ create mode 100644 tests/units/ontology/test_enumeration_attributes.py
+
+diff --git a/changelogs/v0.10.0/Joseph-k-iype_2026-12-26_enumerations.log b/changelogs/v0.10.0/Joseph-k-iype_2026-12-26_enumerations.log
+new file mode 100644
+index 0000000..6c1df9f
+--- /dev/null
++++ b/changelogs/v0.10.0/Joseph-k-iype_2026-12-26_enumerations.log
+@@ -0,0 +1,24 @@
++## feat(ontology): add enumeration attributes to the model, OWL and SHACL
++
++Context: #261. An attribute such as `status` should accept only a fixed list of
++values. Stacked on the `sh:in` fix. The Studio editor is a follow-up.
++
++Changes:
++1. src/back/core/w3c/owl/EnumerationRange.py (new)
++   `enumValues` / `baseDatatype` on a data property: validation, OWL output (an
++   anonymous rdfs:Datatype with owl:oneOf) and import. Labels, notations and
++   definitions travel in an `ontobricks:enumValues` annotation.
++2. src/back/core/w3c/owl/XsdTypes.py (new)
++   Type-name mapping moved out of OntologyGenerator (size budget).
++3. OntologyGenerator, OntologyParser, ClassModel
++   Write, read, inherit and sync the new keys. The enumeration is no longer a
++   candidate for a `oneOf` class axiom.
++4. Editor.py
++   Rejects empty or duplicate values, and different lists for one attribute name
++   shared by several classes (they are one OWL property).
++5. SHACLService.py / ValueConstraints.py
++   Suggests an `sh:in` rule for each enumeration.
++6. ontology-shared-panels.js, ontology-information.js
++   Saving or importing keeps attribute fields instead of rebuilding them.
++
++Tests: uv run --frozen pytest -q -m "not scenario" --ignore=tests/units/api/test_routes.py
+diff --git a/src/back/core/w3c/owl/EnumerationRange.py b/src/back/core/w3c/owl/EnumerationRange.py
+new file mode 100644
+index 0000000..9e67924
+--- /dev/null
++++ b/src/back/core/w3c/owl/EnumerationRange.py
+@@ -0,0 +1,160 @@
++"""Enumeration attributes: a data property limited to a fixed list of values.
++
++In the model an attribute carries ``enumValues``
++(``[{value, label?, notation?, definition?}]``) and ``baseDatatype``. In OWL its
++range is an anonymous ``rdfs:Datatype`` listing the values with ``owl:oneOf``;
++labels, notations and definitions, which that list cannot hold, travel in an
++``ontobricks:enumValues`` annotation.
++"""
++
++import json
++from typing import Any, Callable, Dict, List
++
++from rdflib import BNode, Graph, Literal, URIRef
++from rdflib.collection import Collection
++from rdflib.namespace import OWL, RDF, RDFS, XSD
++from rdflib.term import Node
++
++from back.core.errors import ValidationError
++from back.core.w3c.owl.XsdTypes import XsdTypes
++from shared.config.constants import ONTOBRICKS_NS
++
++
++class EnumerationRange:
++    """Validate, write and read the allowed values of a data property."""
++
++    FIELDS = ("enumValues", "baseDatatype")
++    DESCRIPTIONS = ("label", "notation", "definition")
++
++    @staticmethod
++    def fields(attribute: Dict) -> Dict:
++        """The enumeration keys present on *attribute*, for copying it."""
++        return {k: attribute[k] for k in EnumerationRange.FIELDS if k in attribute}
++
++    @staticmethod
++    def values(attribute: Any) -> List[str]:
++        """Allowed values of an attribute; empty when it is not an enumeration."""
++        if not isinstance(attribute, dict):
++            return []
++        return [str(v.get("value", "")) for v in attribute.get("enumValues") or []]
++
++    @staticmethod
++    def validate(classes: List[Dict]) -> None:
++        """Reject empty, duplicate or conflicting values.
++
++        Attributes with one name share one OWL property, so two classes cannot
++        give it different lists.
++
++        Raises:
++            ValidationError: naming the offending attribute.
++        """
++        seen: Dict[str, List[str]] = {}
++        for cls in classes:
++            for attribute in cls.get("dataProperties") or []:
++                values = EnumerationRange.values(attribute)
++                if not values:
++                    continue
++                name = attribute.get("name") or attribute.get("localName") or ""
++                if any(not v.strip() for v in values):
++                    raise ValidationError(f"Attribute '{name}' has an empty value")
++                if len(set(values)) != len(values):
++                    raise ValidationError(f"Attribute '{name}' lists a value twice")
++                if seen.setdefault(name, values) != values:
++                    raise ValidationError(
++                        f"Attribute '{name}' is shared by several classes and "
++                        "must list the same values in each"
++                    )
++
++    @staticmethod
++    def apply(
++        graph: Graph,
++        classes: List[Dict],
++        uri_for: Callable[[str, str], URIRef],
++        sanitize: Callable[[str], str],
++    ) -> None:
++        """Replace the range of every enumeration attribute in *classes*.
++
++        Run after all properties are written, so a mirrored property entry
++        cannot add a second range.
++        """
++        for cls in classes:
++            for attribute in cls.get("dataProperties") or []:
++                if not EnumerationRange.values(attribute):
++                    continue
++                if attribute.get("inherited"):
++                    continue
++                name = attribute.get("name") or attribute.get("localName") or ""
++                local = sanitize(name.strip())
++                if local:
++                    prop = uri_for(local, str(attribute.get("uri", "")))
++                    EnumerationRange._write(graph, prop, attribute)
++
++    @staticmethod
++    def _write(graph: Graph, prop: URIRef, attribute: Dict) -> None:
++        datatype = XsdTypes.uri(attribute.get("baseDatatype") or "string")
++        # A plain literal is already an xsd:string.
++        literal_type = None if datatype == XSD.string else datatype
++
++        value_range, head = BNode(), BNode()
++        graph.remove((prop, RDFS.range, None))
++        graph.add((prop, RDFS.range, value_range))
++        graph.add((value_range, RDF.type, RDFS.Datatype))
++        graph.add((value_range, OWL.oneOf, head))
++        Collection(
++            graph,
++            head,
++            [
++                Literal(v, datatype=literal_type, normalize=False)
++                for v in EnumerationRange.values(attribute)
++            ],
++        )
++
++        entries = attribute["enumValues"]
++        if any(e.get(k) for e in entries for k in EnumerationRange.DESCRIPTIONS):
++            graph.add((prop, ONTOBRICKS_NS.enumValues, Literal(json.dumps(entries))))
++
++    @staticmethod
++    def read(graph: Graph, prop: Node) -> Dict:
++        """``enumValues`` and ``baseDatatype`` of *prop*, or an empty dict."""
++        for value_range in graph.objects(prop, RDFS.range):
++            head = graph.value(value_range, OWL.oneOf)
++            if not isinstance(value_range, BNode) or head is None:
++                continue
++            members = list(Collection(graph, head))
++            if not members:
++                continue
++            described = EnumerationRange._descriptions(graph, prop)
++            return {
++                "enumValues": [
++                    {"value": str(m), **described.get(str(m), {})} for m in members
++                ],
++                "baseDatatype": XsdTypes.curie(
++                    getattr(members[0], "datatype", None) or XSD.string
++                ),
++            }
++        return {}
++
++    @staticmethod
++    def _descriptions(graph: Graph, prop: Node) -> Dict[str, Dict]:
++        annotation = graph.value(prop, ONTOBRICKS_NS.enumValues)
++        try:
++            entries = json.loads(str(annotation)) if annotation else []
++            return {
++                str(e["value"]): {
++                    k: e[k] for k in EnumerationRange.DESCRIPTIONS if e.get(k)
++                }
++                for e in entries
++            }
++        except (ValueError, TypeError, KeyError, AttributeError):
++            # A hand-edited annotation must not block the import.
++            return {}
++
++    @staticmethod
++    def plain_range(graph: Graph, value_range: Node) -> Node:
++        """The base datatype when *value_range* is an enumeration, else itself."""
++        if isinstance(value_range, BNode):
++            head = graph.value(value_range, OWL.oneOf)
++            if head is not None and (value_range, RDF.type, RDFS.Datatype) in graph:
++                first = graph.value(head, RDF.first)
++                return getattr(first, "datatype", None) or XSD.string
++        return value_range
+diff --git a/src/back/core/w3c/owl/OntologyGenerator.py b/src/back/core/w3c/owl/OntologyGenerator.py
+index 635072e..f5efe5a 100644
+--- a/src/back/core/w3c/owl/OntologyGenerator.py
++++ b/src/back/core/w3c/owl/OntologyGenerator.py
+@@ -11,6 +11,8 @@ from back.core.logging import get_logger
+ from back.core.w3c.owl.OntologyRdfExtras import OntologyRdfExtras
+ from back.core.w3c.owl.iri import serialize_graph
+ from shared.config.constants import ONTOBRICKS_NS
++from back.core.w3c.owl.EnumerationRange import EnumerationRange
++from back.core.w3c.owl.XsdTypes import XsdTypes
+ 
+ logger = get_logger(__name__)
+ 
+@@ -114,6 +116,10 @@ class OntologyGenerator:
+         for prop in self.properties:
+             self._add_property(prop)
+ 
++        EnumerationRange.apply(
++            self.graph, self.classes, self._effective_uri, self._sanitize_name
++        )
++
+         # Add property constraints
+         for constraint in self.constraints:
+             self._add_constraint(constraint)
+@@ -754,37 +760,9 @@ class OntologyGenerator:
+         prop_type = (
+             data_prop.get("type", "string") if isinstance(data_prop, dict) else "string"
+         )
+-        range_uri = self._get_xsd_type(prop_type)
++        range_uri = XsdTypes.uri(prop_type)
+         self.graph.add((prop_uri, RDFS.range, range_uri))
+ 
+-    def _get_xsd_type(self, type_name: str) -> URIRef:
+-        """Convert a type name to XSD URI.
+-
+-        Args:
+-            type_name: Type name (string, integer, date, etc.)
+-
+-        Returns:
+-            XSD URI for the type
+-        """
+-        type_mapping = {
+-            "string": XSD.string,
+-            "text": XSD.string,
+-            "integer": XSD.integer,
+-            "int": XSD.integer,
+-            "number": XSD.decimal,
+-            "decimal": XSD.decimal,
+-            "float": XSD.float,
+-            "double": XSD.double,
+-            "boolean": XSD.boolean,
+-            "bool": XSD.boolean,
+-            "date": XSD.date,
+-            "datetime": XSD.dateTime,
+-            "time": XSD.time,
+-            "uri": XSD.anyURI,
+-            "url": XSD.anyURI,
+-        }
+-        return type_mapping.get(type_name.lower(), XSD.string)
+-
+     def _add_property(self, prop: Dict):
+         """Add a property to the ontology.
+ 
+@@ -866,7 +844,7 @@ class OntologyGenerator:
+             if range_ref.startswith("xsd:"):
+                 # Handle XSD datatypes
+                 datatype = range_ref.replace("xsd:", "")
+-                range_uri = self._get_xsd_type(datatype)
++                range_uri = XsdTypes.uri(datatype)
+             else:
+                 range_uri = self._resolve_uri(range_ref)
+             self.graph.add((prop_uri, RDFS.range, range_uri))
+diff --git a/src/back/core/w3c/owl/OntologyParser.py b/src/back/core/w3c/owl/OntologyParser.py
+index 960ebf1..ea68da8 100644
+--- a/src/back/core/w3c/owl/OntologyParser.py
++++ b/src/back/core/w3c/owl/OntologyParser.py
+@@ -9,6 +9,7 @@ from back.core.logging import get_logger
+ from back.core.errors import ValidationError
+ from back.core.w3c.owl.OntologyRdfExtras import OntologyRdfExtras
+ from shared.config.constants import DEFAULT_BASE_URI, ONTOBRICKS_NS
++from back.core.w3c.owl.EnumerationRange import EnumerationRange
+ 
+ logger = get_logger(__name__)
+ 
+@@ -403,6 +404,7 @@ class OntologyParser:
+                 "localName": prop_local_name,
+                 "label": prop_label or prop_local_name,
+                 "uri": prop_uri,
++                **EnumerationRange.read(self.graph, prop),
+             }
+ 
+             for domain in self.graph.objects(prop, RDFS.domain):
+@@ -509,8 +511,6 @@ class OntologyParser:
+             result = list(grandparent_props)
+             for prop in parent.get("dataProperties", []):
+                 inherited_from = prop.get("inheritedFrom", parent_name)
+-                if prop.get("inherited"):
+-                    inherited_from = prop["inheritedFrom"]
+                 result.append(
+                     {
+                         "name": prop.get("name", ""),
+@@ -519,6 +519,7 @@ class OntologyParser:
+                         "uri": prop.get("uri", ""),
+                         "inherited": True,
+                         "inheritedFrom": inherited_from,
++                        **EnumerationRange.fields(prop),
+                     }
+                 )
+             return result
+@@ -585,7 +586,7 @@ class OntologyParser:
+                 range_val = None
+                 range_uri = ""
+                 for rng in self.graph.objects(prop, RDFS.range):
+-                    range_uri = str(rng)
++                    range_uri = str(EnumerationRange.plain_range(self.graph, rng))
+                     range_val = self._extract_local_name(range_uri)
+                     break
+ 
+@@ -1070,7 +1071,7 @@ class OntologyParser:
+         # Extract oneOf (enumeration)
+         for subj in self.graph.subjects(OWL.oneOf, None):
+             subj_uri = str(subj)
+-            if subj_uri.startswith("_:"):
++            if (subj, RDF.type, RDFS.Datatype) in self.graph:
+                 continue
+ 
+             for list_node in self.graph.objects(subj, OWL.oneOf):
+diff --git a/src/back/core/w3c/owl/XsdTypes.py b/src/back/core/w3c/owl/XsdTypes.py
+new file mode 100644
+index 0000000..ffeaf40
+--- /dev/null
++++ b/src/back/core/w3c/owl/XsdTypes.py
+@@ -0,0 +1,38 @@
++"""Friendly type names used by the ontology model, mapped to XSD datatypes."""
++
++from rdflib import URIRef
++from rdflib.namespace import XSD
++
++
++class XsdTypes:
++    """Convert type names such as ``integer`` or ``xsd:date`` to XSD URIs."""
++
++    _BY_NAME = {
++        "string": XSD.string,
++        "text": XSD.string,
++        "integer": XSD.integer,
++        "int": XSD.integer,
++        "number": XSD.decimal,
++        "decimal": XSD.decimal,
++        "float": XSD.float,
++        "double": XSD.double,
++        "boolean": XSD.boolean,
++        "bool": XSD.boolean,
++        "date": XSD.date,
++        "datetime": XSD.dateTime,
++        "time": XSD.time,
++        "uri": XSD.anyURI,
++        "url": XSD.anyURI,
++        "anyuri": XSD.anyURI,
++    }
++
++    @staticmethod
++    def uri(type_name: str) -> URIRef:
++        """XSD URI for *type_name*; unknown names are strings."""
++        name = type_name.lower().removeprefix("xsd:")
++        return XsdTypes._BY_NAME.get(name, XSD.string)
++
++    @staticmethod
++    def curie(datatype: URIRef) -> str:
++        """``xsd:<local name>`` for an XSD datatype URI."""
++        return f"xsd:{str(datatype).rsplit('#', 1)[-1]}"
+diff --git a/src/back/core/w3c/shacl/SHACLService.py b/src/back/core/w3c/shacl/SHACLService.py
+index a38821f..140f734 100644
+--- a/src/back/core/w3c/shacl/SHACLService.py
++++ b/src/back/core/w3c/shacl/SHACLService.py
+@@ -47,6 +47,16 @@ BOUND_COMPARATORS = {
+ }
+ 
+ #: Constraint kinds :meth:`SHACLService.evaluate_shape_in_memory` can check.
++#: XSD ranges that become ``sh:datatype`` suggestions, and their aliases.
++XSD_TYPES = frozenset(
++    f"xsd:{name}"
++    for name in (
++        "string integer int long short decimal float double boolean "
++        "date dateTime duration anyURI"
++    ).split()
++)
++XSD_REMAP = {f"xsd:{name}": "xsd:integer" for name in ("int", "long", "short")}
++
+ #: A shape outside this set is reported as not evaluated rather than passing —
+ #: an engine that cannot run a rule must not vouch for the data.
+ IN_MEMORY_TYPES = frozenset(
+@@ -873,17 +883,6 @@ class SHACLService:
+             cls_uri = constraint.get("classUri") or (_cls_uri(cls_name) if cls_name else "")
+             return cls_name, cls_uri, prop_name, prop_uri
+ 
+-        _XSD_TYPES = {
+-            "xsd:string", "xsd:integer", "xsd:int", "xsd:long", "xsd:short",
+-            "xsd:decimal", "xsd:float", "xsd:double", "xsd:boolean",
+-            "xsd:date", "xsd:dateTime", "xsd:duration", "xsd:anyURI",
+-        }
+-        _XSD_REMAP = {
+-            "xsd:int": "xsd:integer",
+-            "xsd:long": "xsd:integer",
+-            "xsd:short": "xsd:integer",
+-        }
+-
+         suggestions: List[Dict] = []
+         seen_ids: set = set()
+ 
+@@ -958,6 +957,12 @@ class SHACLService:
+                 prop_name = dp.get("name") or dp.get("localName", "")
+                 prop_uri = dp.get("uri") or _prop_uri_fallback(prop_name)
+                 _add_min_count(cls_name, cls_uri, prop_name, prop_uri)
++                allowed = ValueConstraints.suggestion(
++                    cls_name, cls_uri, prop_name, prop_uri, dp
++                )
++                if allowed:
++                    sid = _stable_id("allowed", cls_name, prop_name)
++                    _add(SHACLService.create_shape(shape_id=sid, **allowed))
+ 
+         # ── 2. Datatype: DatatypeProperty with XSD range ──
+         for prop in properties:
+@@ -965,8 +970,8 @@ class SHACLService:
+             if ptype == "ObjectProperty" or ptype == "owl:ObjectProperty":
+                 continue
+             range_val = (prop.get("range") or "").strip()
+-            range_val = _XSD_REMAP.get(range_val, range_val)
+-            if range_val not in _XSD_TYPES:
++            range_val = XSD_REMAP.get(range_val, range_val)
++            if range_val not in XSD_TYPES:
+                 continue
+             prop_name = prop.get("name", "")
+             prop_uri = prop.get("uri") or _prop_uri_fallback(prop_name)
+diff --git a/src/back/core/w3c/shacl/ValueConstraints.py b/src/back/core/w3c/shacl/ValueConstraints.py
+index 33535fc..9f04b85 100644
+--- a/src/back/core/w3c/shacl/ValueConstraints.py
++++ b/src/back/core/w3c/shacl/ValueConstraints.py
+@@ -9,6 +9,7 @@ from rdflib import Graph
+ from rdflib.term import Node
+ 
+ from back.core.graphdb.constants import RDF_TYPE
++from back.core.w3c.owl.EnumerationRange import EnumerationRange
+ from back.core.w3c.shacl.constants import SH
+ 
+ 
+@@ -25,6 +26,25 @@ class ValueConstraints:
+             values = [values]
+         return [str(v) for v in values]
+ 
++    @staticmethod
++    def suggestion(
++        cls_name: str, cls_uri: str, prop_name: str, prop_uri: str, attribute: Dict
++    ) -> Optional[Dict]:
++        """``create_shape`` arguments for an enumeration attribute, else ``None``."""
++        values = EnumerationRange.values(attribute)
++        if not values or not cls_name or not prop_name:
++            return None
++        return {
++            "category": "conformance",
++            "target_class": cls_name,
++            "target_class_uri": cls_uri,
++            "property_path": prop_name,
++            "property_uri": prop_uri,
++            "shacl_type": "sh:in",
++            "parameters": {"sh:in": values},
++            "message": f"{cls_name}.{prop_name} must be one of: {', '.join(values)}",
++        }
++
+     @staticmethod
+     def split(
+         g: Graph, property_shape: Node, kind: str, category: str, params: Dict
+diff --git a/src/back/objects/ontology/ClassModel.py b/src/back/objects/ontology/ClassModel.py
+index 355f73c..3d4f984 100644
+--- a/src/back/objects/ontology/ClassModel.py
++++ b/src/back/objects/ontology/ClassModel.py
+@@ -6,6 +6,7 @@ Fowler Extract Class. ``Ontology`` keeps one-line delegators.
+ from __future__ import annotations
+ 
+ from typing import Any, Callable, Dict, List, Optional, Set, Tuple
++from back.core.w3c.owl.EnumerationRange import EnumerationRange
+ 
+ class ClassModel:
+     """URI hygiene, class/property builders, completeness checks."""
+@@ -218,6 +219,7 @@ class ClassModel:
+                     "localName": prop.get("localName", pname),
+                     "label": prop.get("label", pname),
+                     "uri": prop.get("uri", ""),
++                    **EnumerationRange.fields(prop),
+                 }
+             )
+ 
+diff --git a/src/back/objects/ontology/Editor.py b/src/back/objects/ontology/Editor.py
+index 90ff2ff..545b1f0 100644
+--- a/src/back/objects/ontology/Editor.py
++++ b/src/back/objects/ontology/Editor.py
+@@ -12,6 +12,7 @@ from back.core.logging import get_logger
+ from back.objects.ontology.ClassModel import ClassModel
+ from back.objects.ontology.Owl import Owl
+ from back.objects.ontology.ReferenceClass import ReferenceClass
++from back.core.w3c.owl.EnumerationRange import EnumerationRange
+ 
+ if TYPE_CHECKING:
+     from back.objects.session.DomainSession import DomainSession
+@@ -127,6 +128,7 @@ class Editor:
+         old_props = list(s.get_properties())
+         ontology_config = raw_body.get("config", raw_body)
+         ontology_config = ClassModel.ensure_uris(ontology_config)
++        EnumerationRange.validate(ontology_config.get("classes", []))
+ 
+         def _on_replace(prop: Dict[str, Any], field: str, old: Any, new: Any) -> None:
+             logger.debug(
+@@ -586,6 +588,7 @@ class Editor:
+ 
+     def add_class(self, data: Dict[str, Any]) -> Dict[str, Any]:
+         """Build a class from *data*, append if unique URI and name, clear cache and save."""
++        EnumerationRange.validate([data])
+         s = self._domain
+         classes = list(s.get_classes())
+         new_class = ClassModel.build_class_from_data(data)
+@@ -606,6 +609,7 @@ class Editor:
+ 
+     def update_class(self, data: Dict[str, Any]) -> Dict[str, Any]:
+         """Find class by *uri* in data, merge updates, clear cache and save."""
++        EnumerationRange.validate([data])
+         s = self._domain
+         classes = list(s.get_classes())
+         class_uri = data.get("uri")
+diff --git a/src/front/static/ontology/js/ontology-information.js b/src/front/static/ontology/js/ontology-information.js
+index ba65223..0f2a11e 100644
+--- a/src/front/static/ontology/js/ontology-information.js
++++ b/src/front/static/ontology/js/ontology-information.js
+@@ -328,6 +328,7 @@ async function parseAndLoadOwl(content, filename) {
+                     if (!name || seen.has(name)) continue;
+                     seen.add(name);
+                     merged.push({
++                        ...attr,
+                         name,
+                         localName: attr.localName || name,
+                         label: attr.label || name,
+@@ -726,6 +727,7 @@ async function parseAndLoadRdfs(content, filename) {
+                     if (!name || seen.has(name)) continue;
+                     seen.add(name);
+                     merged.push({
++                        ...attr,
+                         name,
+                         localName: attr.localName || name,
+                         label: attr.label || name,
+diff --git a/src/front/static/ontology/js/ontology-shared-panels.js b/src/front/static/ontology/js/ontology-shared-panels.js
+index 6606e13..e457fff 100644
+--- a/src/front/static/ontology/js/ontology-shared-panels.js
++++ b/src/front/static/ontology/js/ontology-shared-panels.js
+@@ -1067,7 +1067,7 @@ async function openEntityPanelForEdit(idx, options = {}) {
+     sharedPanelInheritedAttributes = getSharedInheritedProperties(cls.parent);
+     const inheritedNames = new Set(sharedPanelInheritedAttributes.map(a => a.name));
+     sharedPanelOwnAttributes = (cls.dataProperties || [])
+-        .map(p => ({ name: p.name || p.localName || p }))
++        .map(p => (typeof p === 'string' ? { name: p } : { ...p, name: p.name || p.localName }))
+         .filter(a => !inheritedNames.has(a.name));
+     
+     // Jump straight to a specific tab (e.g. Designer context-menu shortcuts)
+@@ -1142,7 +1142,7 @@ async function openEntityPanelForView(idx, options = {}) {
+     sharedPanelInheritedAttributes = getSharedInheritedProperties(cls.parent);
+     const inheritedNames = new Set(sharedPanelInheritedAttributes.map(a => a.name));
+     sharedPanelOwnAttributes = (cls.dataProperties || [])
+-        .map(p => ({ name: p.name || p.localName || p }))
++        .map(p => (typeof p === 'string' ? { name: p } : { ...p, name: p.name || p.localName }))
+         .filter(a => !inheritedNames.has(a.name));
+     
+     // Jump straight to a specific tab (e.g. Designer context-menu shortcuts)
+@@ -1521,7 +1521,7 @@ function commitOpenEntityAttributesToConfig(persist) {
+     if (!cls) return;
+     cls.dataProperties = sharedPanelOwnAttributes
+         .filter(a => a.name && a.name.trim())
+-        .map(a => ({ name: a.name.trim(), localName: a.name.trim() }));
++        .map(a => ({ ...a, name: a.name.trim(), localName: a.name.trim() }));
+     if (persist && typeof window.saveConfigToSession === 'function') {
+         window.saveConfigToSession();
+     }
+@@ -3956,7 +3956,7 @@ async function saveSharedEntity(options = {}) {
+         && (OntologyState.config.classes || []).some((c, i) => c.name === name && i !== sharedPanelEditIndex);
+     if (duplicateEntity) { showNotification(`An entity with ID "${name}" already exists`, 'warning'); return; }
+     
+-    const validAttributes = sharedPanelOwnAttributes.filter(a => a.name?.trim()).map(a => ({ name: a.name.trim(), localName: a.name.trim() }));
++    const validAttributes = sharedPanelOwnAttributes.filter(a => a.name?.trim()).map(a => ({ ...a, name: a.name.trim(), localName: a.name.trim() }));
+     
+     console.log('[SharedPanel] Saving - sharedPanelDashboardParams:', JSON.stringify(sharedPanelDashboardParams));
+     
+diff --git a/tests/units/front/test_studio_attribute_save.py b/tests/units/front/test_studio_attribute_save.py
+new file mode 100644
+index 0000000..c52981a
+--- /dev/null
++++ b/tests/units/front/test_studio_attribute_save.py
+@@ -0,0 +1,24 @@
++"""The Studio entity panel must not drop attribute fields it does not edit."""
++
++from pathlib import Path
++
++import pytest
++
++pytestmark = pytest.mark.unit
++
++JS_DIR = Path(__file__).resolve().parents[3] / "src/front/static/ontology/js"
++JS = (JS_DIR / "ontology-shared-panels.js").read_text(encoding="utf-8")
++
++
++def test_saved_attributes_are_merged_not_rebuilt():
++    assert "({ name: a.name.trim(), localName: a.name.trim() })" not in JS
++
++
++def test_loaded_attributes_keep_their_stored_fields():
++    assert ".map(p => ({ name: p.name || p.localName || p }))" not in JS
++
++
++def test_owl_import_keeps_attribute_fields():
++    source = (JS_DIR / "ontology-information.js").read_text(encoding="utf-8")
++
++    assert source.count("merged.push({") == source.count("...attr,") == 2
+diff --git a/tests/units/ontology/test_enumeration_attributes.py b/tests/units/ontology/test_enumeration_attributes.py
+new file mode 100644
+index 0000000..d2c7f73
+--- /dev/null
++++ b/tests/units/ontology/test_enumeration_attributes.py
+@@ -0,0 +1,190 @@
++"""Enumeration attributes: a data property limited to a fixed list of values."""
++
++from unittest.mock import MagicMock
++
++import pytest
++from rdflib import BNode, Graph, Literal
++from rdflib.collection import Collection
++from rdflib.namespace import OWL, RDF, RDFS, XSD
++
++from back.core.errors import ValidationError
++from back.core.w3c.owl.OntologyGenerator import OntologyGenerator
++from back.core.w3c.owl.OntologyParser import OntologyParser
++from back.core.w3c.shacl.SHACLService import SHACLService
++from back.objects.ontology.ClassModel import ClassModel
++from back.objects.ontology.Editor import Editor
++
++pytestmark = pytest.mark.unit
++
++BASE = "http://example.org/o#"
++
++STATUS = [
++    {"value": "open", "label": "Open", "definition": "Not yet handled"},
++    {"value": "closed", "notation": "C"},
++]
++
++
++def _attr(name="status", values=STATUS, datatype=None):
++    attr = {"name": name, "localName": name}
++    if values is not None:
++        attr["enumValues"] = values
++    if datatype:
++        attr["baseDatatype"] = datatype
++    return attr
++
++
++def _classes(*attrs):
++    return [{"name": "Ticket", "uri": BASE + "Ticket", "dataProperties": list(attrs)}]
++
++
++def _turtle(classes, properties=None):
++    return OntologyGenerator(
++        base_uri=BASE,
++        ontology_name="o",
++        classes=classes,
++        properties=properties or [],
++    ).generate()
++
++
++def _parsed_attr(turtle, cls="Ticket", name="status"):
++    parsed = {c["name"]: c for c in OntologyParser(turtle).get_classes()}
++    return {a["name"]: a for a in parsed[cls]["dataProperties"]}[name]
++
++
++def _ranges(turtle):
++    g = Graph().parse(data=turtle, format="turtle")
++    prop = next(g.subjects(RDF.type, OWL.DatatypeProperty))
++    return g, list(g.objects(prop, RDFS.range))
++
++
++class TestOwlOutput:
++    def test_range_is_an_anonymous_datatype_listing_the_values(self):
++        g, ranges = _ranges(_turtle(_classes(_attr())))
++
++        assert len(ranges) == 1 and isinstance(ranges[0], BNode)
++        assert (ranges[0], RDF.type, RDFS.Datatype) in g
++        head = g.value(ranges[0], OWL.oneOf)
++        assert list(Collection(g, head)) == [Literal("open"), Literal("closed")]
++
++    def test_values_are_typed_with_the_base_datatype(self):
++        attr = _attr(values=[{"value": "1"}, {"value": "2"}], datatype="xsd:integer")
++
++        g, ranges = _ranges(_turtle(_classes(attr)))
++
++        head = g.value(ranges[0], OWL.oneOf)
++        assert {m.datatype for m in Collection(g, head)} == {XSD.integer}
++
++    def test_attribute_without_values_keeps_its_datatype_range(self):
++        _, ranges = _ranges(_turtle(_classes(_attr(values=None))))
++
++        assert ranges == [XSD.string]
++
++
++class TestRoundTrip:
++    def test_values_labels_and_definitions_survive(self):
++        attr = _parsed_attr(_turtle(_classes(_attr())))
++
++        assert attr["enumValues"] == STATUS
++        assert attr["baseDatatype"] == "xsd:string"
++
++    def test_base_datatype_survives(self):
++        source = _attr(values=[{"value": "1"}], datatype="xsd:integer")
++
++        attr = _parsed_attr(_turtle(_classes(source)))
++
++        assert attr["baseDatatype"] == "xsd:integer"
++
++    def test_mirrored_datatype_property_does_not_add_a_second_range(self):
++        mirror = {
++            "name": "status",
++            "type": "DatatypeProperty",
++            "domain": "Ticket",
++            "range": "xsd:string",
++        }
++
++        turtle = _turtle(_classes(_attr()), [mirror])
++
++        _, ranges = _ranges(turtle)
++        assert len(ranges) == 1 and isinstance(ranges[0], BNode)
++
++    def test_plain_attribute_gets_no_enumeration_keys(self):
++        attr = _parsed_attr(_turtle(_classes(_attr(values=None))))
++
++        assert "enumValues" not in attr and "baseDatatype" not in attr
++
++    def test_property_list_reports_the_base_datatype_as_range(self):
++        props = OntologyParser(_turtle(_classes(_attr()))).get_properties()
++
++        assert [p["range"] for p in props] == ["string"]
++
++    def test_enumeration_is_not_read_as_a_class_axiom(self):
++        axioms = OntologyParser(_turtle(_classes(_attr()))).get_axioms()
++
++        assert [a for a in axioms if a["type"] == "oneOf"] == []
++
++    def test_subclass_inherits_the_values(self):
++        classes = _classes(_attr()) + [
++            {"name": "Bug", "uri": BASE + "Bug", "parent": "Ticket"}
++        ]
++
++        attr = _parsed_attr(_turtle(classes), cls="Bug")
++
++        assert attr["enumValues"] == STATUS
++
++
++class TestModel:
++    def test_attribute_synced_from_properties_keeps_the_values(self):
++        config = {
++            "classes": [{"name": "Ticket"}],
++            "properties": [{**_attr(), "type": "DatatypeProperty", "domain": "Ticket"}],
++        }
++
++        ClassModel.sync_class_data_properties(config)
++
++        assert config["classes"][0]["dataProperties"][0]["enumValues"] == STATUS
++
++    @pytest.mark.parametrize(
++        "values",
++        [[{"value": ""}], [{"value": "a"}, {"value": "a"}], [{"label": "no value"}]],
++    )
++    def test_editor_rejects_empty_or_duplicate_values(self, values):
++        session = MagicMock()
++        session.get_classes.return_value = []
++
++        with pytest.raises(ValidationError, match="status"):
++            Editor(session).add_class(_classes(_attr(values=values))[0])
++
++    def test_editor_save_rejects_bad_values_before_writing(self):
++        session = MagicMock()
++        session.get_classes.return_value = []
++        session.get_properties.return_value = []
++
++        with pytest.raises(ValidationError):
++            Editor(session).save_ontology_config_from_editor(
++                {"classes": _classes(_attr(values=[{"value": " "}]))}
++            )
++
++        session.save.assert_not_called()
++
++    def test_classes_sharing_an_attribute_must_agree_on_its_values(self):
++        session = MagicMock()
++        session.get_classes.return_value = []
++        session.get_properties.return_value = []
++        classes = _classes(_attr()) + [
++            {"name": "Order", "dataProperties": [_attr(values=[{"value": "paid"}])]}
++        ]
++
++        with pytest.raises(ValidationError, match="status"):
++            Editor(session).save_ontology_config_from_editor({"classes": classes})
++
++
++class TestSuggestedRule:
++    def test_one_allowed_values_rule_per_enumeration(self):
++        shapes = SHACLService.suggest_from_ontology(
++            _classes(_attr(), _attr("title", values=None)), [], BASE
++        )
++
++        rules = [s for s in shapes if s["shacl_type"] == "sh:in"]
++        assert [r["property_path"] for r in rules] == ["status"]
++        assert rules[0]["parameters"] == {"sh:in": ["open", "closed"]}
++        assert rules[0]["category"] == "conformance"
+-- 
+2.43.0
+
