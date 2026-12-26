@@ -1,8 +1,8 @@
-From 127113d6e0ec97a6c1b9ce82f36b5a3ed00041dd Mon Sep 17 00:00:00 2001
+From 111d59996e6c43ab83a107e53efd1ec9e489bbb4 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Sat, 26 Dec 2026 05:25:36 +0000
-Subject: [PATCH] feat(ontology): add enumeration attributes to the model, OWL
- and SHACL
+Subject: [PATCH 2/2] feat(ontology): add enumeration attributes to the model,
+ OWL and SHACL
 
 A data property can carry a fixed list of allowed values. It is written as an
 owl:oneOf datatype, read back on import, and suggests an sh:in rule.
@@ -10,11 +10,13 @@ owl:oneOf datatype, read back on import, and suggests an sh:in rule.
 Co-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_01ApfTKEQBkHkZow4W8qQ9ar
 ---
- .../Joseph-k-iype_2026-12-26_enumerations.log |  24 +++
+ .../v0.10.0/Joseph-k-iype_2026-12-26.log      |  41 ++++
+ docs/user-guide.md                            |   5 +
  src/back/core/w3c/owl/EnumerationRange.py     | 160 +++++++++++++++
  src/back/core/w3c/owl/OntologyGenerator.py    |  38 +---
  src/back/core/w3c/owl/OntologyParser.py       |   9 +-
  src/back/core/w3c/owl/XsdTypes.py             |  38 ++++
+ src/back/core/w3c/owl/__init__.py             |   4 +
  src/back/core/w3c/shacl/SHACLService.py       |  31 +--
  src/back/core/w3c/shacl/ValueConstraints.py   |  20 ++
  src/back/objects/ontology/ClassModel.py       |   2 +
@@ -23,19 +25,21 @@ Claude-Session: https://claude.ai/code/session_01ApfTKEQBkHkZow4W8qQ9ar
  .../ontology/js/ontology-shared-panels.js     |   8 +-
  .../units/front/test_studio_attribute_save.py |  24 +++
  .../ontology/test_enumeration_attributes.py   | 190 ++++++++++++++++++
- 13 files changed, 499 insertions(+), 51 deletions(-)
- create mode 100644 changelogs/v0.10.0/Joseph-k-iype_2026-12-26_enumerations.log
+ 15 files changed, 525 insertions(+), 51 deletions(-)
  create mode 100644 src/back/core/w3c/owl/EnumerationRange.py
  create mode 100644 src/back/core/w3c/owl/XsdTypes.py
  create mode 100644 tests/units/front/test_studio_attribute_save.py
  create mode 100644 tests/units/ontology/test_enumeration_attributes.py
 
-diff --git a/changelogs/v0.10.0/Joseph-k-iype_2026-12-26_enumerations.log b/changelogs/v0.10.0/Joseph-k-iype_2026-12-26_enumerations.log
-new file mode 100644
-index 0000000..6c1df9f
---- /dev/null
-+++ b/changelogs/v0.10.0/Joseph-k-iype_2026-12-26_enumerations.log
-@@ -0,0 +1,24 @@
+diff --git a/changelogs/v0.10.0/Joseph-k-iype_2026-12-26.log b/changelogs/v0.10.0/Joseph-k-iype_2026-12-26.log
+index 7ec46b67..1494e258 100644
+--- a/changelogs/v0.10.0/Joseph-k-iype_2026-12-26.log
++++ b/changelogs/v0.10.0/Joseph-k-iype_2026-12-26.log
+@@ -34,3 +34,44 @@ Modified files:
+ - tests/units/front/test_dataquality_allowed_values.py
+ 
+ Tests: uv run --frozen pytest -q -m "not scenario" --ignore=tests/units/api/test_routes.py → 14277 passed, 337 skipped
++
 +## feat(ontology): add enumeration attributes to the model, OWL and SHACL
 +
 +Context: #261. An attribute such as `status` should accept only a fixed list of
@@ -59,10 +63,42 @@ index 0000000..6c1df9f
 +6. ontology-shared-panels.js, ontology-information.js
 +   Saving or importing keeps attribute fields instead of rebuilding them.
 +
-+Tests: uv run --frozen pytest -q -m "not scenario" --ignore=tests/units/api/test_routes.py
++Modified files:
++- src/back/core/w3c/owl/EnumerationRange.py
++- src/back/core/w3c/owl/XsdTypes.py
++- src/back/core/w3c/owl/__init__.py
++- src/back/core/w3c/owl/OntologyGenerator.py
++- src/back/core/w3c/owl/OntologyParser.py
++- src/back/core/w3c/shacl/SHACLService.py
++- src/back/core/w3c/shacl/ValueConstraints.py
++- src/back/objects/ontology/ClassModel.py
++- src/back/objects/ontology/Editor.py
++- src/front/static/ontology/js/ontology-information.js
++- src/front/static/ontology/js/ontology-shared-panels.js
++- tests/units/ontology/test_enumeration_attributes.py
++- tests/units/front/test_studio_attribute_save.py
++- docs/user-guide.md
++
++Tests: uv run --frozen pytest -q -m "not scenario" --ignore=tests/units/api/test_routes.py → 14297 passed, 337 skipped
+diff --git a/docs/user-guide.md b/docs/user-guide.md
+index 00bd45a9..c5c5bcef 100644
+--- a/docs/user-guide.md
++++ b/docs/user-guide.md
+@@ -3229,6 +3229,11 @@ All imports merge the fetched content, parse it, and store the result in the cur
+ 
+ ### OWL Import
+ 
++An attribute whose range is a list of values (`owl:oneOf` on an `rdfs:Datatype`)
++is imported as an **enumeration**. The values are kept on export, and data
++quality suggestions include an `sh:in` rule for them. Ontology Studio has no
++editor for the list yet.
++
+ Import an ontology written in the **Web Ontology Language (OWL)**.
+ 
+ #### From a Local File
 diff --git a/src/back/core/w3c/owl/EnumerationRange.py b/src/back/core/w3c/owl/EnumerationRange.py
 new file mode 100644
-index 0000000..9e67924
+index 00000000..9e679249
 --- /dev/null
 +++ b/src/back/core/w3c/owl/EnumerationRange.py
 @@ -0,0 +1,160 @@
@@ -227,7 +263,7 @@ index 0000000..9e67924
 +                return getattr(first, "datatype", None) or XSD.string
 +        return value_range
 diff --git a/src/back/core/w3c/owl/OntologyGenerator.py b/src/back/core/w3c/owl/OntologyGenerator.py
-index 635072e..f5efe5a 100644
+index 635072ed..f5efe5ae 100644
 --- a/src/back/core/w3c/owl/OntologyGenerator.py
 +++ b/src/back/core/w3c/owl/OntologyGenerator.py
 @@ -11,6 +11,8 @@ from back.core.logging import get_logger
@@ -299,7 +335,7 @@ index 635072e..f5efe5a 100644
                  range_uri = self._resolve_uri(range_ref)
              self.graph.add((prop_uri, RDFS.range, range_uri))
 diff --git a/src/back/core/w3c/owl/OntologyParser.py b/src/back/core/w3c/owl/OntologyParser.py
-index 960ebf1..ea68da8 100644
+index 960ebf18..ea68da80 100644
 --- a/src/back/core/w3c/owl/OntologyParser.py
 +++ b/src/back/core/w3c/owl/OntologyParser.py
 @@ -9,6 +9,7 @@ from back.core.logging import get_logger
@@ -355,7 +391,7 @@ index 960ebf1..ea68da8 100644
              for list_node in self.graph.objects(subj, OWL.oneOf):
 diff --git a/src/back/core/w3c/owl/XsdTypes.py b/src/back/core/w3c/owl/XsdTypes.py
 new file mode 100644
-index 0000000..ffeaf40
+index 00000000..ffeaf408
 --- /dev/null
 +++ b/src/back/core/w3c/owl/XsdTypes.py
 @@ -0,0 +1,38 @@
@@ -397,8 +433,29 @@ index 0000000..ffeaf40
 +    def curie(datatype: URIRef) -> str:
 +        """``xsd:<local name>`` for an XSD datatype URI."""
 +        return f"xsd:{str(datatype).rsplit('#', 1)[-1]}"
+diff --git a/src/back/core/w3c/owl/__init__.py b/src/back/core/w3c/owl/__init__.py
+index 9acfb858..ea7d8ea3 100644
+--- a/src/back/core/w3c/owl/__init__.py
++++ b/src/back/core/w3c/owl/__init__.py
+@@ -1,5 +1,7 @@
+ """OWL utilities for ontology generation and parsing."""
+ 
++from back.core.w3c.owl.EnumerationRange import EnumerationRange
++from back.core.w3c.owl.XsdTypes import XsdTypes
+ from back.core.w3c.owl.OntologyGenerator import OntologyGenerator
+ from back.core.w3c.owl.OntologyParser import OntologyParser
+ from back.core.w3c.owl.OntologyRdfExtras import OntologyRdfExtras
+@@ -10,6 +12,8 @@ __all__ = [
+     "OntologyGenerator",
+     "OntologyParser",
+     "OntologyRdfExtras",
++    "EnumerationRange",
++    "XsdTypes",
+     "OntologyConflictDetector",
+     "ConflictReport",
+     "ConflictItem",
 diff --git a/src/back/core/w3c/shacl/SHACLService.py b/src/back/core/w3c/shacl/SHACLService.py
-index a38821f..140f734 100644
+index a38821f9..140f7343 100644
 --- a/src/back/core/w3c/shacl/SHACLService.py
 +++ b/src/back/core/w3c/shacl/SHACLService.py
 @@ -47,6 +47,16 @@ BOUND_COMPARATORS = {
@@ -461,7 +518,7 @@ index a38821f..140f734 100644
              prop_name = prop.get("name", "")
              prop_uri = prop.get("uri") or _prop_uri_fallback(prop_name)
 diff --git a/src/back/core/w3c/shacl/ValueConstraints.py b/src/back/core/w3c/shacl/ValueConstraints.py
-index 33535fc..9f04b85 100644
+index 33535fc1..9f04b855 100644
 --- a/src/back/core/w3c/shacl/ValueConstraints.py
 +++ b/src/back/core/w3c/shacl/ValueConstraints.py
 @@ -9,6 +9,7 @@ from rdflib import Graph
@@ -499,7 +556,7 @@ index 33535fc..9f04b85 100644
      def split(
          g: Graph, property_shape: Node, kind: str, category: str, params: Dict
 diff --git a/src/back/objects/ontology/ClassModel.py b/src/back/objects/ontology/ClassModel.py
-index 355f73c..3d4f984 100644
+index 355f73c0..3d4f984a 100644
 --- a/src/back/objects/ontology/ClassModel.py
 +++ b/src/back/objects/ontology/ClassModel.py
 @@ -6,6 +6,7 @@ Fowler Extract Class. ``Ontology`` keeps one-line delegators.
@@ -519,7 +576,7 @@ index 355f73c..3d4f984 100644
              )
  
 diff --git a/src/back/objects/ontology/Editor.py b/src/back/objects/ontology/Editor.py
-index 90ff2ff..545b1f0 100644
+index 90ff2ffc..545b1f0d 100644
 --- a/src/back/objects/ontology/Editor.py
 +++ b/src/back/objects/ontology/Editor.py
 @@ -12,6 +12,7 @@ from back.core.logging import get_logger
@@ -555,7 +612,7 @@ index 90ff2ff..545b1f0 100644
          classes = list(s.get_classes())
          class_uri = data.get("uri")
 diff --git a/src/front/static/ontology/js/ontology-information.js b/src/front/static/ontology/js/ontology-information.js
-index ba65223..0f2a11e 100644
+index ba652234..0f2a11e5 100644
 --- a/src/front/static/ontology/js/ontology-information.js
 +++ b/src/front/static/ontology/js/ontology-information.js
 @@ -328,6 +328,7 @@ async function parseAndLoadOwl(content, filename) {
@@ -575,7 +632,7 @@ index ba65223..0f2a11e 100644
                          localName: attr.localName || name,
                          label: attr.label || name,
 diff --git a/src/front/static/ontology/js/ontology-shared-panels.js b/src/front/static/ontology/js/ontology-shared-panels.js
-index 6606e13..e457fff 100644
+index 6606e134..e457fffc 100644
 --- a/src/front/static/ontology/js/ontology-shared-panels.js
 +++ b/src/front/static/ontology/js/ontology-shared-panels.js
 @@ -1067,7 +1067,7 @@ async function openEntityPanelForEdit(idx, options = {}) {
@@ -616,7 +673,7 @@ index 6606e13..e457fff 100644
      
 diff --git a/tests/units/front/test_studio_attribute_save.py b/tests/units/front/test_studio_attribute_save.py
 new file mode 100644
-index 0000000..c52981a
+index 00000000..c52981a0
 --- /dev/null
 +++ b/tests/units/front/test_studio_attribute_save.py
 @@ -0,0 +1,24 @@
@@ -646,7 +703,7 @@ index 0000000..c52981a
 +    assert source.count("merged.push({") == source.count("...attr,") == 2
 diff --git a/tests/units/ontology/test_enumeration_attributes.py b/tests/units/ontology/test_enumeration_attributes.py
 new file mode 100644
-index 0000000..d2c7f73
+index 00000000..d2c7f738
 --- /dev/null
 +++ b/tests/units/ontology/test_enumeration_attributes.py
 @@ -0,0 +1,190 @@
