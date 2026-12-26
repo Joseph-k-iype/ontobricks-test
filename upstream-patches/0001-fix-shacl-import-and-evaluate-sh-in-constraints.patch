@@ -1,0 +1,682 @@
+From 41a39b36bb3c4b59112efc935d56cf3aeda9d5a2 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 26 Dec 2026 05:05:36 +0000
+Subject: [PATCH] fix(shacl): import and evaluate sh:in constraints
+
+Import read no values, export did not attach the list, and neither engine
+could evaluate the constraint.
+
+Co-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01ApfTKEQBkHkZow4W8qQ9ar
+---
+ .../v0.10.0/Joseph-k-iype_2026-12-26.log      |  34 +++++
+ src/back/core/w3c/shacl/SHACLGenerator.py     |  12 +-
+ src/back/core/w3c/shacl/SHACLParser.py        |  59 ++++----
+ src/back/core/w3c/shacl/SHACLService.py       |  33 ++---
+ src/back/core/w3c/shacl/ValueConstraints.py   | 116 +++++++++++++++
+ .../ontology/js/ontology-dataquality.js       |  32 +++-
+ tests/back/core/w3c/shacl/test_shacl_in.py    | 138 ++++++++++++++++++
+ .../front/test_dataquality_allowed_values.py  |  39 +++++
+ 8 files changed, 412 insertions(+), 51 deletions(-)
+ create mode 100644 changelogs/v0.10.0/Joseph-k-iype_2026-12-26.log
+ create mode 100644 src/back/core/w3c/shacl/ValueConstraints.py
+ create mode 100644 tests/back/core/w3c/shacl/test_shacl_in.py
+ create mode 100644 tests/units/front/test_dataquality_allowed_values.py
+
+diff --git a/changelogs/v0.10.0/Joseph-k-iype_2026-12-26.log b/changelogs/v0.10.0/Joseph-k-iype_2026-12-26.log
+new file mode 100644
+index 0000000..9759ff6
+--- /dev/null
++++ b/changelogs/v0.10.0/Joseph-k-iype_2026-12-26.log
+@@ -0,0 +1,34 @@
++## fix(shacl): import and evaluate sh:in constraints
++
++Context: `sh:in` (a fixed list of allowed values) did not work end to end.
++Import dropped the values and labelled a lone rule `sh:minCount`, export built
++the RDF list without attaching it to the property shape, and neither the SQL
++nor the in-memory engine could evaluate it. Related to #261.
++
++Changes:
++1. src/back/core/w3c/shacl/ValueConstraints.py (new)
++   Parsing, SQL and in-memory evaluation of `sh:in`. The existing `sh:hasValue`
++   checks moved here unchanged, to stay inside the size budget.
++2. src/back/core/w3c/shacl/SHACLParser.py
++   Reads the list. `sh:in` gets its own shape when the property has other
++   constraints, because each engine runs one check per shape.
++3. src/back/core/w3c/shacl/SHACLGenerator.py
++   Links the list to the property shape with `sh:in`.
++4. src/back/core/w3c/shacl/SHACLService.py
++   Delegates to ValueConstraints. An empty list stays "not evaluated".
++5. src/front/static/ontology/js/ontology-dataquality.js
++   "Allowed values (sh:in)" rule type, one value per line.
++
++Behaviour: values are compared as strings and case-sensitively; a missing value
++passes. IRI or typed list members are imported and exported as strings.
++
++Modified files:
++- src/back/core/w3c/shacl/SHACLGenerator.py
++- src/back/core/w3c/shacl/SHACLParser.py
++- src/back/core/w3c/shacl/SHACLService.py
++- src/back/core/w3c/shacl/ValueConstraints.py
++- src/front/static/ontology/js/ontology-dataquality.js
++- tests/back/core/w3c/shacl/test_shacl_in.py
++- tests/units/front/test_dataquality_allowed_values.py
++
++Tests: uv run --frozen pytest -q -m "not scenario" --ignore=tests/units/api/test_routes.py → 14277 passed, 337 skipped
+diff --git a/src/back/core/w3c/shacl/SHACLGenerator.py b/src/back/core/w3c/shacl/SHACLGenerator.py
+index 2f0e054..d5d4d78 100644
+--- a/src/back/core/w3c/shacl/SHACLGenerator.py
++++ b/src/back/core/w3c/shacl/SHACLGenerator.py
+@@ -173,11 +173,13 @@ class SHACLGenerator:
+             "sh:datatype": (SH.datatype, lambda v: DATATYPE_MAP.get(str(v), URIRef(v))),
+         }
+         if param == "sh:in":
+-            lst_node = BNode()
+-            g.add((lst_node, RDF.type, RDF.List))
+-            self._build_rdf_list(
+-                g, lst_node, value if isinstance(value, list) else [value]
+-            )
++            items = value if isinstance(value, list) else [value]
++            if not items:
++                g.add((ps, SH["in"], RDF.nil))
++                return
++            head = BNode()
++            g.add((ps, SH["in"], head))
++            self._build_rdf_list(g, head, items)
+             return
+ 
+         entry = mapping.get(param)
+diff --git a/src/back/core/w3c/shacl/SHACLParser.py b/src/back/core/w3c/shacl/SHACLParser.py
+index 76b1dfa..9b2e872 100644
+--- a/src/back/core/w3c/shacl/SHACLParser.py
++++ b/src/back/core/w3c/shacl/SHACLParser.py
+@@ -14,6 +14,7 @@ from rdflib.namespace import RDF
+ 
+ from back.core.logging import get_logger
+ from back.core.w3c.shacl.constants import PARAM_CATEGORY_HINTS, SEVERITY_REVERSE, SH
++from back.core.w3c.shacl.ValueConstraints import ValueConstraints
+ 
+ logger = get_logger(__name__)
+ 
+@@ -90,11 +91,9 @@ class SHACLParser:
+                     )
+ 
+             for ps in g.objects(node_shape, SH.property):
+-                shape = self._parse_property_shape(
+-                    g, ps, target_class, target_class_uri
++                shapes.extend(
++                    self._parse_property_shape(g, ps, target_class, target_class_uri)
+                 )
+-                if shape:
+-                    shapes.append(shape)
+ 
+             for sparql_node in g.objects(node_shape, SH.sparql):
+                 shape = self._parse_sparql_constraint(
+@@ -144,7 +143,8 @@ class SHACLParser:
+         ps,
+         target_class: str,
+         target_class_uri: str,
+-    ) -> Optional[Dict]:
++    ) -> List[Dict]:
++        """Parse one ``sh:property`` node into its shape dicts."""
+         prop_uri = ""
+         prop_path = ""
+         for path in g.objects(ps, SH.path):
+@@ -153,7 +153,7 @@ class SHACLParser:
+             break
+ 
+         if not prop_uri:
+-            return None
++            return []
+ 
+         params: Dict = {}
+         shacl_type = ""
+@@ -188,10 +188,6 @@ class SHACLParser:
+                 if hint and not category:
+                     category = hint
+ 
+-        category = self._refine_category(category, params)
+-        if not shacl_type:
+-            shacl_type = "sh:minCount"
+-
+         severity = "sh:Violation"
+         for sev in g.objects(ps, SH.severity):
+             severity = SEVERITY_REVERSE.get(str(sev), "sh:Violation")
+@@ -202,25 +198,34 @@ class SHACLParser:
+             message = str(msg)
+             break
+ 
+-        label = message or f"{shacl_type} on {target_class}.{prop_path}"
+-
+-        return self._with_stable_id(
+-            f"shape_{category}_{target_class}_{prop_path}",
+-            {
+-                "category": category or "conformance",
+-                "label": label,
+-                "target_class": target_class,
+-                "target_class_uri": target_class_uri,
+-                "property_path": prop_path,
+-                "property_uri": prop_uri,
+-                "shacl_type": shacl_type,
+-                "parameters": params,
+-                "severity": severity,
+-                "message": message,
+-                "enabled": True,
+-            },
++        constraints = ValueConstraints.split(
++            g,
++            ps,
++            shacl_type or "sh:minCount",
++            self._refine_category(category, params),
++            params,
+         )
+ 
++        return [
++            self._with_stable_id(
++                f"shape_{kind_category}_{target_class}_{prop_path}",
++                {
++                    "category": kind_category,
++                    "label": message or f"{kind} on {target_class}.{prop_path}",
++                    "target_class": target_class,
++                    "target_class_uri": target_class_uri,
++                    "property_path": prop_path,
++                    "property_uri": prop_uri,
++                    "shacl_type": kind,
++                    "parameters": kind_params,
++                    "severity": severity,
++                    "message": message,
++                    "enabled": True,
++                },
++            )
++            for kind, kind_category, kind_params in constraints
++        ]
++
+     def _parse_sparql_constraint(
+         self,
+         g: Graph,
+diff --git a/src/back/core/w3c/shacl/SHACLService.py b/src/back/core/w3c/shacl/SHACLService.py
+index b53f4aa..a38821f 100644
+--- a/src/back/core/w3c/shacl/SHACLService.py
++++ b/src/back/core/w3c/shacl/SHACLService.py
+@@ -24,6 +24,7 @@ from back.core.w3c.shacl.constants import (
+ from back.core.w3c.shacl import ShapeConditions
+ from back.core.w3c.shacl.SHACLGenerator import SHACLGenerator
+ from back.core.w3c.shacl.SHACLParser import SHACLParser
++from back.core.w3c.shacl.ValueConstraints import ValueConstraints
+ 
+ logger = get_logger(__name__)
+ 
+@@ -49,7 +50,7 @@ BOUND_COMPARATORS = {
+ #: A shape outside this set is reported as not evaluated rather than passing —
+ #: an engine that cannot run a rule must not vouch for the data.
+ IN_MEMORY_TYPES = frozenset(
+-    {"sh:minCount", "sh:maxCount", "sh:pattern", "sh:hasValue", "sh:class"}
++    {"sh:minCount", "sh:maxCount", "sh:pattern", "sh:hasValue", "sh:class", "sh:in"}
+     | set(RANGE_OPS)
+     | set(LENGTH_OPS)
+ )
+@@ -1539,17 +1540,9 @@ class SHACLService:
+                 esc,
+             )
+ 
+-        if shacl_type == "sh:hasValue":
+-            val = str(params.get("sh:hasValue", ""))
+-            if not val or not cls_uri or not prop_uri:
+-                return None
+-            return (
+-                f"SELECT t1.subject AS s\n"
+-                f"FROM {table} t1\n"
+-                f"LEFT JOIN {table} t2 ON t1.subject = t2.subject "
+-                f"AND t2.predicate = '{esc(prop_uri)}' AND t2.object = '{esc(val)}'\n"
+-                f"WHERE t1.predicate = '{RDF_TYPE}' AND t1.object = '{esc(cls_uri)}'\n"
+-                f"  AND t2.subject IS NULL"
++        if shacl_type in ValueConstraints.TYPES:
++            return ValueConstraints.sql(
++                shacl_type, params, cls_uri, prop_uri, table, esc
+             )
+ 
+         if shacl_type == "sh:class":
+@@ -1587,6 +1580,8 @@ class SHACLService:
+         from a clean result — callers must ask first and report the check as
+         not run.
+         """
++        if (shape.get("parameters") or {}).get("sh:in") == []:
++            return False
+         if shape.get("shacl_type", "") in IN_MEMORY_TYPES:
+             return True
+         params = shape.get("parameters", {}) or {}
+@@ -1701,13 +1696,15 @@ class SHACLService:
+                 subj_by_pred,
+             )
+ 
+-        if shacl_type == "sh:hasValue":
+-            expected = str(params.get("sh:hasValue", ""))
+-            if not expected or not cls_uri or not prop_uri:
++        if shacl_type in ValueConstraints.TYPES:
++            if not cls_uri or not prop_uri:
+                 return []
+-            instances = _class_instances(cls_uri)
+-            prop_vals = subj_by_pred.get(prop_uri, {})
+-            return [{"s": s} for s in instances if expected not in prop_vals.get(s, [])]
++            return ValueConstraints.violations(
++                shacl_type,
++                params,
++                _class_instances(cls_uri),
++                subj_by_pred.get(prop_uri, {}),
++            )
+ 
+         if shacl_type == "sh:class":
+             target_type = str(params.get("sh:class", ""))
+diff --git a/src/back/core/w3c/shacl/ValueConstraints.py b/src/back/core/w3c/shacl/ValueConstraints.py
+new file mode 100644
+index 0000000..33535fc
+--- /dev/null
++++ b/src/back/core/w3c/shacl/ValueConstraints.py
+@@ -0,0 +1,116 @@
++"""Constraints on which values a property may take: ``sh:hasValue``, ``sh:in``.
++
++Values are compared as strings, which is what the triple store holds.
++"""
++
++from typing import Callable, Dict, List, Optional, Tuple
++
++from rdflib import Graph
++from rdflib.term import Node
++
++from back.core.graphdb.constants import RDF_TYPE
++from back.core.w3c.shacl.constants import SH
++
++
++class ValueConstraints:
++    """Parse and evaluate value constraints for the SHACL parser and service."""
++
++    TYPES = ("sh:hasValue", "sh:in")
++
++    @staticmethod
++    def allowed(params: Dict) -> List[str]:
++        """The ``sh:in`` list as strings."""
++        values = (params or {}).get("sh:in", [])
++        if not isinstance(values, list):
++            values = [values]
++        return [str(v) for v in values]
++
++    @staticmethod
++    def split(
++        g: Graph, property_shape: Node, kind: str, category: str, params: Dict
++    ) -> List[Tuple[str, str, Dict]]:
++        """Give ``sh:in`` a constraint of its own, beside any others.
++
++        Each engine runs one check per shape, so sharing a shape with another
++        constraint would leave one of the two unchecked.
++
++        Args:
++            g: Graph holding the property shape.
++            property_shape: The ``sh:property`` node.
++            kind: ``shacl_type`` of the other constraints.
++            category: Quality category of the other constraints.
++            params: Parameters of the other constraints.
++
++        Returns:
++            ``(shacl_type, category, parameters)`` per shape to create.
++        """
++        head = next(g.objects(property_shape, SH["in"]), None)
++        if head is None:
++            return [(kind, category, params)]
++        allowed = ("sh:in", "conformance", {"sh:in": [str(v) for v in g.items(head)]})
++        return [(kind, category, params), allowed] if params else [allowed]
++
++    @staticmethod
++    def sql(
++        shacl_type: str,
++        params: Dict,
++        cls_uri: str,
++        prop_uri: str,
++        table: str,
++        esc: Callable[[str], str],
++    ) -> Optional[str]:
++        """Violation query, or ``None`` when there is nothing to check."""
++        if not cls_uri or not prop_uri:
++            return None
++
++        if shacl_type == "sh:in":
++            allowed = ValueConstraints.allowed(params)
++            if not allowed:
++                return None
++            literals = ", ".join(f"'{esc(v)}'" for v in allowed)
++            return (
++                f"SELECT t1.subject AS s, t2.object AS val\n"
++                f"FROM {table} t1\n"
++                f"JOIN {table} t2 ON t1.subject = t2.subject "
++                f"AND t2.predicate = '{esc(prop_uri)}'\n"
++                f"WHERE t1.predicate = '{RDF_TYPE}' AND t1.object = '{esc(cls_uri)}'\n"
++                f"  AND t2.object NOT IN ({literals})"
++            )
++
++        val = str(params.get("sh:hasValue", ""))
++        if not val:
++            return None
++        return (
++            f"SELECT t1.subject AS s\n"
++            f"FROM {table} t1\n"
++            f"LEFT JOIN {table} t2 ON t1.subject = t2.subject "
++            f"AND t2.predicate = '{esc(prop_uri)}' AND t2.object = '{esc(val)}'\n"
++            f"WHERE t1.predicate = '{RDF_TYPE}' AND t1.object = '{esc(cls_uri)}'\n"
++            f"  AND t2.subject IS NULL"
++        )
++
++    @staticmethod
++    def violations(
++        shacl_type: str,
++        params: Dict,
++        instances: set,
++        values_by_subject: Dict[str, List[str]],
++    ) -> List[Dict[str, str]]:
++        """Evaluate the constraint in memory over the target class instances."""
++        if shacl_type == "sh:in":
++            allowed = set(ValueConstraints.allowed(params))
++            if not allowed:
++                return []
++            return [
++                {"s": s, "val": val}
++                for s in instances
++                for val in values_by_subject.get(s, [])
++                if val not in allowed
++            ]
++
++        expected = str(params.get("sh:hasValue", ""))
++        if not expected:
++            return []
++        return [
++            {"s": s} for s in instances if expected not in values_by_subject.get(s, [])
++        ]
+diff --git a/src/front/static/ontology/js/ontology-dataquality.js b/src/front/static/ontology/js/ontology-dataquality.js
+index 70cb7e2..3ca7d58 100644
+--- a/src/front/static/ontology/js/ontology-dataquality.js
++++ b/src/front/static/ontology/js/ontology-dataquality.js
+@@ -89,6 +89,7 @@ window.DataQualityModule = {
+                 <select class="form-select" id="dqParamConformanceType" onchange="DataQualityModule.onConformanceTypeChange()">
+                     <option value="sh:pattern">Regex pattern (sh:pattern)</option>
+                     <option value="sh:hasValue">Fixed value (sh:hasValue)</option>
++                    <option value="sh:in">Allowed values (sh:in)</option>
+                     <option value="sh:minInclusive">Numeric range</option>
+                     <option value="sh:minLength">String length</option>
+                 </select>
+@@ -105,6 +106,12 @@ window.DataQualityModule = {
+                     <input type="text" class="form-control" id="dqParamHasValue" placeholder="Expected value">
+                 </div>
+             </div>
++            <div id="dqConformanceInGroup" style="display:none">
++                <div class="mb-3">
++                    <label class="form-label">Allowed values (one per line)</label>
++                    <textarea class="form-control" id="dqParamIn" rows="4" placeholder="open"></textarea>
++                </div>
++            </div>
+             <div id="dqConformanceRangeGroup" style="display:none">
+                 <div class="row mb-3">
+                     <div class="col-6">
+@@ -608,6 +615,7 @@ window.DataQualityModule = {
+         const type = document.getElementById('dqParamConformanceType').value;
+         document.getElementById('dqConformancePatternGroup').style.display = type === 'sh:pattern' ? '' : 'none';
+         document.getElementById('dqConformanceValueGroup').style.display = type === 'sh:hasValue' ? '' : 'none';
++        document.getElementById('dqConformanceInGroup').style.display = type === 'sh:in' ? '' : 'none';
+         document.getElementById('dqConformanceRangeGroup').style.display = type === 'sh:minInclusive' ? '' : 'none';
+         document.getElementById('dqConformanceLengthGroup').style.display = type === 'sh:minLength' ? '' : 'none';
+         this._autoFillMessage();
+@@ -618,6 +626,7 @@ window.DataQualityModule = {
+             'dqParamMinCount', 'dqParamMaxCount',
+             'dqParamUniquenessType', 'dqParamConsistencyType', 'dqParamTargetType', 'dqParamDatatype',
+             'dqParamConformanceType', 'dqParamPattern', 'dqParamHasValue',
++            'dqParamIn',
+             'dqParamRangeMin', 'dqParamRangeMax', 'dqParamLenMin', 'dqParamLenMax',
+             'dqParamStructuralType',
+         ];
+@@ -706,6 +715,8 @@ window.DataQualityModule = {
+                 } else if (k === 'sh:datatype') {
+                     const xsd = v.includes(':') ? v : `xsd:${v}`;
+                     lines.push(`        sh:datatype ${xsd} ;`);
++                } else if (k === 'sh:in') {
++                    lines.push(`        sh:in ( ${v.map(x => `"${this._escTurtle(x)}"`).join(' ')} ) ;`);
+                 } else if (typeof v === 'number') {
+                     lines.push(`        ${k} ${v} ;`);
+                 } else {
+@@ -720,6 +731,13 @@ window.DataQualityModule = {
+         el.textContent = lines.join('\n');
+     },
+ 
++    _allowedValues() {
++        return (document.getElementById('dqParamIn')?.value || '')
++            .split('\n')
++            .map(v => v.trim())
++            .filter(Boolean);
++    },
++
+     _escTurtle(s) {
+         return (s || '').replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+     },
+@@ -770,6 +788,9 @@ window.DataQualityModule = {
+             } else if (cType === 'sh:hasValue') {
+                 const val = document.getElementById('dqParamHasValue')?.value || '';
+                 if (cls && prop) msg = `${cls}.${prop} must equal "${val || '...'}"`;
++            } else if (cType === 'sh:in') {
++                const vals = this._allowedValues().join(', ');
++                if (cls && prop) msg = `${cls}.${prop} must be one of: ${vals || '...'}`;
+             } else if (cType === 'sh:minInclusive') {
+                 const min = document.getElementById('dqParamRangeMin')?.value || '';
+                 const max = document.getElementById('dqParamRangeMax')?.value || '';
+@@ -890,7 +911,13 @@ window.DataQualityModule = {
+                 if (tgt) tgt.value = params['sh:class'];
+             }
+         } else if (cat === 'conformance') {
+-            if (params['sh:pattern']) {
++            if (params['sh:in']) {
++                const el = document.getElementById('dqParamConformanceType');
++                if (el) el.value = 'sh:in';
++                this.onConformanceTypeChange();
++                const v = document.getElementById('dqParamIn');
++                if (v) v.value = params['sh:in'].join('\n');
++            } else if (params['sh:pattern']) {
+                 const el = document.getElementById('dqParamConformanceType');
+                 if (el) el.value = 'sh:pattern';
+                 this.onConformanceTypeChange();
+@@ -1019,6 +1046,9 @@ window.DataQualityModule = {
+             } else if (cType === 'sh:hasValue') {
+                 shacl_type = 'sh:hasValue';
+                 parameters['sh:hasValue'] = document.getElementById('dqParamHasValue')?.value || '';
++            } else if (cType === 'sh:in') {
++                shacl_type = 'sh:in';
++                parameters['sh:in'] = this._allowedValues();
+             } else if (cType === 'sh:minInclusive') {
+                 shacl_type = 'sh:minInclusive';
+                 const min = document.getElementById('dqParamRangeMin')?.value;
+diff --git a/tests/back/core/w3c/shacl/test_shacl_in.py b/tests/back/core/w3c/shacl/test_shacl_in.py
+new file mode 100644
+index 0000000..beb5c9c
+--- /dev/null
++++ b/tests/back/core/w3c/shacl/test_shacl_in.py
+@@ -0,0 +1,138 @@
++"""``sh:in`` (allowed values): import, export and evaluation.
++
++The SQL check is run for real against an in-memory SQLite triple table, so
++both engines are held to the same answer on the same data.
++"""
++
++from __future__ import annotations
++
++import sqlite3
++
++import pytest
++from rdflib import Graph
++
++from back.core.graphdb.constants import RDF_TYPE
++from back.core.w3c.shacl.constants import SH
++from back.core.w3c.shacl.SHACLService import SHACLService
++
++CLS = "http://test.org/ontology#Order"
++PROP = "http://test.org/ontology#status"
++#: The triple store writes predicates with ``/`` where the ontology uses ``#``.
++PREDICATE = "http://test.org/ontology/status"
++
++
++def _turtle(constraints: str) -> str:
++    return (
++        "@prefix sh: <http://www.w3.org/ns/shacl#> .\n"
++        "@prefix ex: <http://test.org/ontology#> .\n"
++        "@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .\n"
++        "ex:OrderShape a sh:NodeShape ;\n"
++        "    sh:targetClass ex:Order ;\n"
++        f"    sh:property [ sh:path ex:status ; {constraints} ] .\n"
++    )
++
++
++def _import(constraints: str) -> list:
++    return SHACLService().import_shapes(_turtle(constraints))
++
++
++def _shape(values: list) -> dict:
++    return {
++        "shacl_type": "sh:in",
++        "target_class_uri": CLS,
++        "property_uri": PROP,
++        "parameters": {"sh:in": values},
++    }
++
++
++def _triples(**subjects) -> list:
++    """``name=value`` gives a typed Order; ``None`` leaves status unset."""
++    triples = []
++    for name, value in subjects.items():
++        triples.append({"subject": name, "predicate": RDF_TYPE, "object": CLS})
++        if value is not None:
++            triples.append({"subject": name, "predicate": PREDICATE, "object": value})
++    return triples
++
++
++def _sql_violations(shape: dict, triples: list) -> list:
++    db = sqlite3.connect(":memory:")
++    db.execute("CREATE TABLE t (subject TEXT, predicate TEXT, object TEXT)")
++    db.executemany("INSERT INTO t VALUES (:subject, :predicate, :object)", triples)
++    rows = db.execute(SHACLService.shape_to_sql(shape, "t")).fetchall()
++    return sorted((s, val) for s, val in rows)
++
++
++def _memory_violations(shape: dict, triples: list) -> list:
++    found = SHACLService.evaluate_shape_in_memory(shape, triples)
++    return sorted((v["s"], v["val"]) for v in found)
++
++
++@pytest.mark.unit
++class TestImport:
++    def test_values_are_read_in_order(self):
++        (shape,) = _import('sh:in ( "open" "closed" )')
++        assert shape["shacl_type"] == "sh:in"
++        assert shape["category"] == "conformance"
++        assert shape["parameters"] == {"sh:in": ["open", "closed"]}
++
++    def test_other_constraints_stay_in_their_own_shape(self):
++        shapes = _import('sh:minCount 1 ; sh:in ( "open" "closed" )')
++        by_type = {s["shacl_type"]: s for s in shapes}
++        assert by_type["sh:minCount"]["parameters"] == {"sh:minCount": 1}
++        assert by_type["sh:in"]["parameters"] == {"sh:in": ["open", "closed"]}
++        assert by_type["sh:in"]["category"] == "conformance"
++        assert len({s["id"] for s in shapes}) == 2
++
++    def test_empty_list_is_kept(self):
++        (shape,) = _import("sh:in ()")
++        assert shape["shacl_type"] == "sh:in"
++        assert shape["parameters"] == {"sh:in": []}
++
++
++@pytest.mark.unit
++class TestExport:
++    def test_values_survive_a_round_trip(self):
++        service = SHACLService()
++        first = service.import_shapes(_turtle('sh:in ( "open" "closed" )'))
++        second = service.import_shapes(service.generate_turtle(first))
++        assert [s["parameters"] for s in second] == [{"sh:in": ["open", "closed"]}]
++
++    def test_list_is_attached_to_the_property_shape(self):
++        turtle = SHACLService().generate_turtle(_import('sh:in ( "open" )'))
++        g = Graph().parse(data=turtle, format="turtle")
++        ((ps, head),) = list(g.subject_objects(SH["in"]))
++        assert (ps, SH.path, None) in g
++        assert [str(v) for v in g.items(head)] == ["open"]
++
++    def test_empty_list_survives_a_round_trip(self):
++        service = SHACLService()
++        second = service.import_shapes(service.generate_turtle(_import("sh:in ()")))
++        assert [s["parameters"] for s in second] == [{"sh:in": []}]
++
++
++@pytest.mark.unit
++class TestEvaluation:
++    @pytest.mark.parametrize("evaluate", [_sql_violations, _memory_violations])
++    def test_only_values_outside_the_list_are_violations(self, evaluate):
++        triples = _triples(o1="open", o2="bogus", o3=None, o4="Open")
++        assert evaluate(_shape(["open", "closed"]), triples) == [
++            ("o2", "bogus"),
++            ("o4", "Open"),
++        ]
++
++    @pytest.mark.parametrize("evaluate", [_sql_violations, _memory_violations])
++    def test_quoted_value_is_matched_literally(self, evaluate):
++        triples = _triples(o1="won't fix", o2="wont fix")
++        assert evaluate(_shape(["won't fix"]), triples) == [("o2", "wont fix")]
++
++    def test_backslash_is_escaped_for_spark(self):
++        sql = SHACLService.shape_to_sql(_shape(["a\\"]), "t")
++        assert "'a\\\\'" in sql
++
++    def test_supported_in_memory(self):
++        assert SHACLService.supports_in_memory(_shape(["open"]))
++
++    def test_empty_list_is_not_evaluated(self):
++        assert SHACLService.shape_to_sql(_shape([]), "t") is None
++        assert not SHACLService.supports_in_memory(_shape([]))
+diff --git a/tests/units/front/test_dataquality_allowed_values.py b/tests/units/front/test_dataquality_allowed_values.py
+new file mode 100644
+index 0000000..cd57569
+--- /dev/null
++++ b/tests/units/front/test_dataquality_allowed_values.py
+@@ -0,0 +1,39 @@
++"""Data Quality rule form: the ``sh:in`` (allowed values) constraint.
++
++Without its own form option, opening an imported ``sh:in`` rule and saving it
++would rewrite it as an empty pattern rule.
++"""
++
++from pathlib import Path
++
++import pytest
++
++JS = (
++    Path(__file__).resolve().parents[3]
++    / "src/front/static/ontology/js/ontology-dataquality.js"
++).read_text(encoding="utf-8")
++
++pytestmark = pytest.mark.unit
++
++
++def test_form_offers_allowed_values():
++    assert '<option value="sh:in">' in JS
++    assert 'id="dqParamIn"' in JS
++    assert "getElementById('dqConformanceInGroup')" in JS
++
++
++def test_saving_collects_one_value_per_line():
++    assert "parameters['sh:in'] = this._allowedValues()" in JS
++    assert ".split('\\n')" in JS
++
++
++def test_editing_restores_the_values():
++    assert "params['sh:in'].join('\\n')" in JS
++
++
++def test_typing_updates_the_message_and_preview():
++    assert "'dqParamIn'," in JS
++
++
++def test_preview_writes_a_turtle_list():
++    assert "sh:in ( ${" in JS
+-- 
+2.43.0
+
